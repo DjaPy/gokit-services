@@ -207,8 +207,8 @@ func (p *Producer) StartWithReady(ctx context.Context, ready func()) error {
 }
 
 // Stop implements service.Shutdown. It closes the writer, flushing pending
-// messages. Repeated calls are safe.
-func (p *Producer) Stop(_ context.Context) error {
+// messages, bounded by ctx. Repeated calls are safe.
+func (p *Producer) Stop(ctx context.Context) error {
 	p.mu.RLock()
 	writer := p.writer
 	p.mu.RUnlock()
@@ -218,8 +218,16 @@ func (p *Producer) Stop(_ context.Context) error {
 		if writer == nil {
 			return
 		}
-		if err := writer.Close(); err != nil {
-			errClose = fmt.Errorf("kafkaproducer: close writer: %w", err)
+		done := make(chan error, 1)
+		go func() { done <- writer.Close() }()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				errClose = fmt.Errorf("kafkaproducer: close writer: %w", err)
+			}
+		case <-ctx.Done():
+			errClose = fmt.Errorf("kafkaproducer: close writer: %w", ctx.Err())
 		}
 	})
 	return errClose

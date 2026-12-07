@@ -8,6 +8,18 @@ see the versioning policy in `agent.md`).
 
 ## [Unreleased]
 
+### Fixed
+- `kafka/consumer` — graceful shutdown actually completes in-flight work: `Stop` now drains
+  running handlers (the internal pool is created with `WithDrainOnStop`) and commits their
+  offsets on a context that survives the `Start` context's cancellation. Previously the
+  commit used the already-canceled `Start` context, so every successfully handled message
+  finishing after shutdown began lost its commit and was redelivered after rebalance.
+- `kafka/consumer` — `Stop` works whether or not the `Start` context has been canceled: it
+  cancels consumption itself before draining, mirroring the self-sufficient `Stop` contract
+  of `http/server` and `grpc/server`.
+- `kafka/producer` — `Stop` now respects its context: `Writer.Close` runs bounded by ctx
+  instead of potentially blocking past the shutdown deadline.
+
 ## [0.7.0] - 2026-11-24
 
 ### Added

@@ -239,7 +239,90 @@ func TestConsumer_StopIdempotent(t *testing.T) {
 		return c.Probe(context.Background()) == nil
 	}, startTimeout, pollInterval)
 
+	cancel()
+
 	require.NoError(t, c.Stop(context.Background()))
 	require.NoError(t, c.Stop(context.Background()))
 	require.NoError(t, c.Stop(context.Background()))
+}
+
+// TestConsumer_StopCommitsInFlightHandler verifies that a handler finishing
+// after the Start context is canceled still commits its offset, so the
+// message is not redelivered to the next consumer in the group.
+func TestConsumer_StopCommitsInFlightHandler(t *testing.T) {
+	consumeTimeout := 45 * time.Second
+	brokers := testBrokers(t)
+	topic := uniqueName(t, "topic")
+	group := uniqueName(t, "group")
+	inflightValue := []byte("inflight-commit")
+
+	createTopic(t, brokers, topic)
+	write := func(value []byte) {
+		w := &kafka.Writer{
+			Addr:      kafka.TCP(brokers...),
+			Topic:     topic,
+			Balancer:  &kafka.Hash{},
+			Transport: &kafka.Transport{},
+		}
+		defer w.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		require.NoError(t, w.WriteMessages(ctx, kafka.Message{Value: value}))
+	}
+	write(inflightValue)
+
+	handlerStarted := make(chan struct{}, 1)
+	handlerDone := make(chan struct{}, 1)
+	c := New(brokers, group, WithPrometheusRegisterer(prometheus.NewRegistry()))
+	c.Handle(topic, func(ctx context.Context, _ Message) error {
+		handlerStarted <- struct{}{}
+		<-ctx.Done()
+		time.Sleep(200 * time.Millisecond)
+		handlerDone <- struct{}{}
+		return nil
+	})
+
+	startCtx, cancelStart := context.WithCancel(context.Background())
+	go c.Start(startCtx) //nolint:errcheck // failure surfaces as a missing handler invocation below
+
+	select {
+	case <-handlerStarted:
+	case <-time.After(consumeTimeout):
+		cancelStart()
+		t.Fatal("handler was never invoked")
+	}
+
+	cancelStart()
+	<-handlerDone
+
+	stopCtx, cancelStop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelStop()
+	require.NoError(t, c.Stop(stopCtx))
+
+	received := make(chan Message, 16)
+	second := New(brokers, group, WithPrometheusRegisterer(prometheus.NewRegistry()))
+	second.Handle(topic, func(_ context.Context, msg Message) error {
+		received <- msg
+		return nil
+	})
+
+	secondCtx, cancelSecond := context.WithCancel(context.Background())
+	defer cancelSecond()
+	go second.Start(secondCtx) //nolint:errcheck // failure surfaces as a missing message below
+
+	time.Sleep(3 * time.Second)
+	write([]byte("after-restart"))
+
+	select {
+	case msg := <-received:
+		assert.Equal(t, []byte("after-restart"), msg.Value)
+	case <-time.After(consumeTimeout):
+		t.Fatal("second consumer did not receive the post-restart message")
+	}
+
+	select {
+	case msg := <-received:
+		t.Fatalf("message %q was redelivered after shutdown", msg.Value)
+	case <-time.After(3 * time.Second):
+	}
 }
