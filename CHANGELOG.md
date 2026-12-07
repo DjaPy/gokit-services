@@ -8,6 +8,13 @@ see the versioning policy in `agent.md`).
 
 ## [Unreleased]
 
+### Changed
+- `entrypoint` — the default (non-grouped) mode now runs the shutdown sequence in the same
+  order as `WithShutdownGroups`: bounded `PreStop` hooks run while service contexts are still
+  alive (previously the contexts were canceled first, so a PreStop hook could not serve a
+  final request), and `PostStop` hooks are bounded by the shutdown timeout instead of running
+  with `context.Background()` (previously a hanging hook blocked `Run` forever).
+
 ### Fixed
 - `kafka/consumer` — graceful shutdown actually completes in-flight work: `Stop` now drains
   running handlers (the internal pool is created with `WithDrainOnStop`) and commits their
