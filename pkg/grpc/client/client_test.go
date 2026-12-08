@@ -43,6 +43,10 @@ func TestGrpcClient_ConnAvailableAfterStart(t *testing.T) {
 		return c.Conn() != nil
 	}, startTimeout, time.Millisecond)
 
+	require.Eventually(t, func() bool {
+		return c.Probe(context.Background()) == nil
+	}, startTimeout, time.Millisecond)
+
 	clientCancel()
 
 	select {
@@ -85,4 +89,28 @@ func TestGrpcClient_StopClosesConn(t *testing.T) {
 	require.NoError(t, c.Stop(stopCtx))
 
 	assert.Equal(t, connectivity.Shutdown, c.Conn().GetState())
+}
+
+func TestGrpcClient_ProbeBeforeStart_ReturnsError(t *testing.T) {
+	c := grpccli.NewClient("127.0.0.1:1",
+		grpccli.WithDialOptions(grpclib.WithTransportCredentials(insecure.NewCredentials())),
+	)
+
+	require.Error(t, c.Probe(context.Background()))
+}
+
+func TestGrpcClient_StartFailsWhenServerUnreachable(t *testing.T) {
+	connectTimeout := 500 * time.Millisecond
+
+	c := grpccli.NewClient("127.0.0.1:1",
+		grpccli.WithDialOptions(grpclib.WithTransportCredentials(insecure.NewCredentials())),
+	)
+
+	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
+	defer cancel()
+
+	err := c.Start(ctx)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "grpc client: connect")
 }

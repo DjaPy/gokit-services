@@ -14,6 +14,24 @@ see the versioning policy in `agent.md`).
   alive (previously the contexts were canceled first, so a PreStop hook could not serve a
   final request), and `PostStop` hooks are bounded by the shutdown timeout instead of running
   with `context.Background()` (previously a hanging hook blocked `Run` forever).
+- `http/server` — `WriteTimeout` now defaults to 0 (no timeout) so streaming responses (SSE,
+  long polling) are not cut off after 10s; slow-reader protection comes from
+  `ReadHeaderTimeout`. Set `WithWriteTimeout` explicitly for plain request/response APIs.
+- `http/server` — the `http_handler` metric label falls back to `r.URL.Path` when
+  `r.Pattern` is empty, so requests served by non-ServeMux handlers are no longer collapsed
+  into a single `""` series.
+- `periodic` — with `WithImmediateStart` the service now reports startup readiness before
+  running the first invocation, so a slow first tick no longer delays the whole application's
+  readiness under `entrypoint.WithStartupReadiness`.
+
+### Added
+- `grpc/client` — `Probe` method: returns an error until the connection is ready. The client
+  now also waits for real connectivity in `Start` before signaling readiness, so
+  `WithStartupReadiness` no longer treats a lazy, unconnected channel as ready.
+
+### Fixed
+- `http/client` — `Do` caps the response body at `WithMaxResponseSize` (default 10MB)
+  instead of reading unbounded bodies into memory.
 
 ### Fixed
 - `kafka/consumer` — graceful shutdown actually completes in-flight work: `Stop` now drains

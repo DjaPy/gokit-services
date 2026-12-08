@@ -69,7 +69,7 @@ func TestNewServer_Defaults(t *testing.T) {
 	assert.Equal(t, "0.0.0.0", srv.host)
 	assert.Equal(t, 8080, srv.port)
 	assert.Equal(t, 5*time.Second, srv.readTimeout)
-	assert.Equal(t, 10*time.Second, srv.writeTimeout)
+	assert.Equal(t, time.Duration(0), srv.writeTimeout)
 	assert.Equal(t, 120*time.Second, srv.idleTimeout)
 	assert.Equal(t, "", srv.appName)
 	assert.NotNil(t, srv.logger)

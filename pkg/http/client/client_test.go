@@ -199,3 +199,17 @@ func TestDo_ContextCancelled(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "sending request")
 }
+
+func TestDo_ResponseExceedsMaxSize(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`"` + strings.Repeat("x", 1024) + `"`))
+	}))
+	defer srv.Close()
+
+	c, err := New(srv.URL, WithMaxResponseSize(64))
+	require.NoError(t, err)
+
+	_, err = Do[string](context.Background(), c, http.MethodGet, "/")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeds")
+}

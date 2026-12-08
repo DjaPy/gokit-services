@@ -38,6 +38,8 @@ type Client struct {
 	maxIdleConnsPerHost int
 	idleConnTimeout     time.Duration
 	tlsHandshakeTimeout time.Duration
+
+	maxResponseSize int64
 }
 
 // Option configures a Client at construction time.
@@ -80,10 +82,18 @@ func WithTLSHandshakeTimeout(d time.Duration) Option {
 	return func(c *Client) { c.tlsHandshakeTimeout = d }
 }
 
+// WithMaxResponseSize caps how many bytes Do reads from a response body
+// (Default: 10MB). Zero means no limit.
+func WithMaxResponseSize(n int64) Option {
+	return func(c *Client) { c.maxResponseSize = n }
+}
+
 // WithLogger sets the logger. Default: slog.Default().
 func WithLogger(l *slog.Logger) Option {
 	return func(c *Client) { c.logger = l }
 }
+
+const defaultMaxResponseSize = 10 << 20
 
 // New creates a new Client with the given base URL.
 // All transport parameters have defaults and can be overridden via options.
@@ -101,6 +111,7 @@ func New(baseURL string, opts ...Option) (*Client, error) {
 		maxIdleConnsPerHost: 10,
 		idleConnTimeout:     90 * time.Second,
 		tlsHandshakeTimeout: 10 * time.Second,
+		maxResponseSize:     defaultMaxResponseSize,
 	}
 
 	for _, opt := range opts {
@@ -182,9 +193,21 @@ func Do[T any](ctx context.Context, c *Client, method, p string, opts ...Request
 		}
 	}()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return zero, fmt.Errorf("reading response body: %w", err)
+	var body []byte
+	if c.maxResponseSize > 0 {
+		limited := io.LimitReader(resp.Body, c.maxResponseSize+1)
+		body, err = io.ReadAll(limited)
+		if err != nil {
+			return zero, fmt.Errorf("reading response body: %w", err)
+		}
+		if int64(len(body)) > c.maxResponseSize {
+			return zero, fmt.Errorf("response body exceeds %d bytes", c.maxResponseSize)
+		}
+	} else {
+		body, err = io.ReadAll(resp.Body)
+		if err != nil {
+			return zero, fmt.Errorf("reading response body: %w", err)
+		}
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
