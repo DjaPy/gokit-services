@@ -187,7 +187,7 @@ func (c *Consumer) initMetrics() {
 	c.consumeLag = prom.RegisterOrReuse(c.registerer, prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "kafka_consume_lag",
-			Help: "Consumer lag as reported by the reader (polled snapshot).",
+			Help: "Consumer group lag per topic: high watermark minus committed offset, summed over partitions.",
 		},
 		[]string{"kafka_service", "topic"},
 	))
@@ -244,10 +244,20 @@ func (c *Consumer) StartWithReady(ctx context.Context, ready func()) error {
 	c.started.Store(true)
 	c.logger.Info("kafkaconsumer: connected", "group", c.consumerGroup, "topics", topicList)
 
+	lagClient := &kafka.Client{
+		Addr: kafka.TCP(c.brokers...),
+		Transport: &kafka.Transport{
+			Dial: dialer.DialFunc,
+			SASL: dialer.SASLMechanism,
+			TLS:  dialer.TLS,
+		},
+		Timeout: 10 * time.Second,
+	}
+
 	var wg sync.WaitGroup
 
 	wg.Go(func() { _ = pool.Start(runCtx) })
-	wg.Go(func() { c.pollLag(runCtx, reader) })
+	wg.Go(func() { c.pollLag(runCtx, lagClient, topicList) })
 
 	ready()
 	c.consume(runCtx, commitCtx, reader, pool)
@@ -274,10 +284,11 @@ func (c *Consumer) handlerFor(topic string) (Handler, bool) {
 	return h, ok
 }
 
-// pollLag samples reader statistics on an interval. kafka-go exposes lag as
-// a snapshot rather than an event stream, so it is polled like the pgxpool
-// stats in dbservice.
-func (c *Consumer) pollLag(ctx context.Context, reader *kafka.Reader) {
+// pollLag reports the consumer group lag per topic: the sum over partitions
+// of high-watermark minus committed offset. Reader.Stats() cannot be used
+// here — its Topic field is empty for group readers, so every label would
+// collapse into "".
+func (c *Consumer) pollLag(ctx context.Context, client *kafka.Client, topics []string) {
 	ticker := time.NewTicker(c.metricsInterval)
 	defer ticker.Stop()
 
@@ -286,10 +297,63 @@ func (c *Consumer) pollLag(ctx context.Context, reader *kafka.Reader) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			stats := reader.Stats()
-			c.consumeLag.WithLabelValues(c.appName, stats.Topic).Set(float64(stats.Lag))
+			for _, topic := range topics {
+				lag, err := c.topicLag(ctx, client, topic)
+				if err != nil {
+					c.logger.Error("kafkaconsumer: lag", "topic", topic, "error", err)
+					continue
+				}
+				c.consumeLag.WithLabelValues(c.appName, topic).Set(lag)
+			}
 		}
 	}
+}
+
+func (c *Consumer) topicLag(ctx context.Context, client *kafka.Client, topic string) (float64, error) {
+	metadata, err := client.Metadata(ctx, &kafka.MetadataRequest{Topics: []string{topic}})
+	if err != nil {
+		return 0, fmt.Errorf("metadata: %w", err)
+	}
+	if len(metadata.Topics) == 0 {
+		return 0, fmt.Errorf("no metadata for topic")
+	}
+	commitReq := kafka.OffsetFetchRequest{
+		Addr:    kafka.TCP(c.brokers...),
+		GroupID: c.consumerGroup,
+		Topics:  map[string][]int{},
+	}
+	offsetReq := kafka.ListOffsetsRequest{
+		Addr:   kafka.TCP(c.brokers...),
+		Topics: map[string][]kafka.OffsetRequest{},
+	}
+	for _, partition := range metadata.Topics[0].Partitions {
+		commitReq.Topics[topic] = append(commitReq.Topics[topic], partition.ID)
+		offsetReq.Topics[topic] = append(offsetReq.Topics[topic], kafka.LastOffsetOf(partition.ID))
+	}
+
+	committed, err := client.OffsetFetch(ctx, &commitReq)
+	if err != nil {
+		return 0, fmt.Errorf("offset fetch: %w", err)
+	}
+	committedOffsets := make(map[int]int64, len(committed.Topics[topic]))
+	for _, p := range committed.Topics[topic] {
+		committedOffsets[p.Partition] = p.CommittedOffset
+	}
+
+	last, err := client.ListOffsets(ctx, &offsetReq)
+	if err != nil {
+		return 0, fmt.Errorf("list offsets: %w", err)
+	}
+
+	var lag float64
+	for _, partition := range last.Topics[topic] {
+		committedOffset, ok := committedOffsets[partition.Partition]
+		if !ok || committedOffset < 0 {
+			continue
+		}
+		lag += float64(max(partition.LastOffset-committedOffset, 0))
+	}
+	return lag, nil
 }
 
 // consume fetches messages until ctx is canceled or the reader is closed,

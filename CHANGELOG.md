@@ -23,6 +23,10 @@ see the versioning policy in `agent.md`).
 - `periodic` — with `WithImmediateStart` the service now reports startup readiness before
   running the first invocation, so a slow first tick no longer delays the whole application's
   readiness under `entrypoint.WithStartupReadiness`.
+- `retry` — backoff waits are randomized within ±`Config.Jitter` (default 0.2), so instances
+  restarted together no longer retry in lockstep. Set `Jitter: 0` for deterministic waits.
+- `kafka` — `Probe` now checks every configured broker instead of failing on the first
+  unreachable one.
 
 ### Added
 - `grpc/client` — `Probe` method: returns an error until the connection is ready. The client
@@ -32,6 +36,10 @@ see the versioning policy in `agent.md`).
 ### Fixed
 - `http/client` — `Do` caps the response body at `WithMaxResponseSize` (default 10MB)
   instead of reading unbounded bodies into memory.
+- `kafka/consumer` — `kafka_consume_lag` is now computed per topic from the group's
+  committed offsets and partition high-watermarks. Previously it used `Reader.Stats()`, whose
+  `Topic` field is empty for group readers, collapsing every series into the label `topic=""`
+  and reporting a reader-wide aggregate.
 
 ### Fixed
 - `kafka/consumer` — graceful shutdown actually completes in-flight work: `Stop` now drains

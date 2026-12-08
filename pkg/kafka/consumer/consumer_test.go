@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/segmentio/kafka-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -325,4 +326,73 @@ func TestConsumer_StopCommitsInFlightHandler(t *testing.T) {
 		t.Fatalf("message %q was redelivered after shutdown", msg.Value)
 	case <-time.After(3 * time.Second):
 	}
+}
+
+func TestConsumer_LagMetricPerTopic(t *testing.T) {
+	consumeTimeout := 45 * time.Second
+	brokers := testBrokers(t)
+	topic := uniqueName(t, "topic")
+	group := uniqueName(t, "group")
+	appName := "lag-test-app"
+
+	createTopic(t, brokers, topic)
+	writeMessage(t, brokers, topic, nil, []byte("one"))
+	writeMessage(t, brokers, topic, nil, []byte("two"))
+
+	write := func(value []byte) {
+		w := &kafka.Writer{
+			Addr:      kafka.TCP(brokers...),
+			Topic:     topic,
+			Balancer:  &kafka.Hash{},
+			Transport: &kafka.Transport{},
+		}
+		defer w.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		require.NoError(t, w.WriteMessages(ctx, kafka.Message{Value: value}))
+	}
+
+	received := make(chan struct{}, 2)
+	blocked := make(chan struct{})
+	c := New(brokers, group,
+		WithPrometheusRegisterer(prometheus.NewRegistry()),
+		WithAppName(appName),
+		WithMetricsInterval(200*time.Millisecond),
+	)
+	c.Handle(topic, func(_ context.Context, msg Message) error {
+		if string(msg.Value) == "blocked" {
+			blocked <- struct{}{}
+			select {}
+		}
+		received <- struct{}{}
+		return nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Start(ctx) //nolint:errcheck // failure surfaces as a missing message below
+
+	require.Eventually(t, func() bool {
+		return len(received) == 2
+	}, consumeTimeout, 50*time.Millisecond)
+
+	lagGauge := c.consumeLag.WithLabelValues(appName, topic)
+	require.Eventually(t, func() bool {
+		return gaugeValue(t, lagGauge) == 0
+	}, consumeTimeout, 50*time.Millisecond)
+
+	write([]byte("blocked"))
+	<-blocked
+	require.Eventually(t, func() bool {
+		return gaugeValue(t, lagGauge) == 1
+	}, consumeTimeout, 50*time.Millisecond)
+}
+
+func gaugeValue(t *testing.T, g prometheus.Gauge) float64 {
+	t.Helper()
+	ch := make(chan prometheus.Metric, 1)
+	g.Collect(ch)
+	var model dto.Metric
+	require.NoError(t, (<-ch).Write(&model))
+	return model.GetGauge().GetValue()
 }
