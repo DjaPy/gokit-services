@@ -27,6 +27,12 @@ see the versioning policy in `agent.md`).
   restarted together no longer retry in lockstep. Set `Jitter: 0` for deterministic waits.
 - `kafka` — `Probe` now checks every configured broker instead of failing on the first
   unreachable one.
+- `example/orders-service` — migrated to the v0.7.0 lifecycle: `WithStartupReadiness`
+  with an application readiness gate (`starting/serving/draining`), `WithShutdownGroups`
+  for ordered shutdown, and `RunWithResult` for signal/cause reporting. With PostgreSQL
+  enabled, schema preparation completes before API listeners open (`backendResource`
+  initialize hooks), and worker tasks run with their own timeout decoupled from pool
+  shutdown.
 
 ### Added
 - `grpc/client` — `Probe` method: returns an error until the connection is ready. The client
@@ -36,12 +42,6 @@ see the versioning policy in `agent.md`).
 ### Fixed
 - `http/client` — `Do` caps the response body at `WithMaxResponseSize` (default 10MB)
   instead of reading unbounded bodies into memory.
-- `kafka/consumer` — `kafka_consume_lag` is now computed per topic from the group's
-  committed offsets and partition high-watermarks. Previously it used `Reader.Stats()`, whose
-  `Topic` field is empty for group readers, collapsing every series into the label `topic=""`
-  and reporting a reader-wide aggregate.
-
-### Fixed
 - `kafka/consumer` — graceful shutdown actually completes in-flight work: `Stop` now drains
   running handlers (the internal pool is created with `WithDrainOnStop`) and commits their
   offsets on a context that survives the `Start` context's cancellation. Previously the
@@ -50,15 +50,12 @@ see the versioning policy in `agent.md`).
 - `kafka/consumer` — `Stop` works whether or not the `Start` context has been canceled: it
   cancels consumption itself before draining, mirroring the self-sufficient `Stop` contract
   of `http/server` and `grpc/server`.
+- `kafka/consumer` — `kafka_consume_lag` is now computed per topic from the group's
+  committed offsets and partition high-watermarks. Previously it used `Reader.Stats()`, whose
+  `Topic` field is empty for group readers, collapsing every series into the label `topic=""`
+  and reporting a reader-wide aggregate.
 - `kafka/producer` — `Stop` now respects its context: `Writer.Close` runs bounded by ctx
   instead of potentially blocking past the shutdown deadline.
-
-- `example/orders-service` — migrated to the v0.7.0 lifecycle: `WithStartupReadiness`
-  with an application readiness gate (`starting/serving/draining`), `WithShutdownGroups`
-  for ordered shutdown, and `RunWithResult` for signal/cause reporting. With PostgreSQL
-  enabled, schema preparation completes before API listeners open (`backendResource`
-  initialize hooks), and worker tasks run with their own timeout decoupled from pool
-  shutdown.
 
 ## [0.7.0] - 2026-11-24
 
