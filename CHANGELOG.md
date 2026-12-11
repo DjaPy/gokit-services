@@ -8,6 +8,8 @@ see the versioning policy in `agent.md`).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-11
+
 ### Changed
 - **BREAKING**: `entrypoint` — the default (non-grouped) mode now runs the shutdown sequence
   in the same order as `WithShutdownGroups`: bounded `PreStop` hooks run while service
