@@ -9,22 +9,26 @@ see the versioning policy in `agent.md`).
 ## [Unreleased]
 
 ### Changed
-- `entrypoint` — the default (non-grouped) mode now runs the shutdown sequence in the same
-  order as `WithShutdownGroups`: bounded `PreStop` hooks run while service contexts are still
-  alive (previously the contexts were canceled first, so a PreStop hook could not serve a
-  final request), and `PostStop` hooks are bounded by the shutdown timeout instead of running
-  with `context.Background()` (previously a hanging hook blocked `Run` forever).
-- `http/server` — `WriteTimeout` now defaults to 0 (no timeout) so streaming responses (SSE,
-  long polling) are not cut off after 10s; slow-reader protection comes from
-  `ReadHeaderTimeout`. Set `WithWriteTimeout` explicitly for plain request/response APIs.
+- **BREAKING**: `entrypoint` — the default (non-grouped) mode now runs the shutdown sequence
+  in the same order as `WithShutdownGroups`: bounded `PreStop` hooks run while service
+  contexts are still alive (previously the contexts were canceled first, so a PreStop hook
+  could not serve a final request), and `PostStop` hooks are bounded by the shutdown timeout
+  instead of running with `context.Background()` (previously a hanging hook blocked `Run`
+  forever). Applications relying on the old simple-mode ordering must re-check their PreStop
+  hooks.
+- **BREAKING**: `http/server` — `WriteTimeout` now defaults to 0 (no timeout) so streaming
+  responses (SSE, long polling) are not cut off after 10s; slow-reader protection comes from
+  `ReadHeaderTimeout`. Applications that relied on the implicit 10s cap without setting
+  `WithWriteTimeout` must now set it explicitly.
 - `http/server` — the `http_handler` metric label falls back to `r.URL.Path` when
   `r.Pattern` is empty, so requests served by non-ServeMux handlers are no longer collapsed
   into a single `""` series.
 - `periodic` — with `WithImmediateStart` the service now reports startup readiness before
   running the first invocation, so a slow first tick no longer delays the whole application's
   readiness under `entrypoint.WithStartupReadiness`.
-- `retry` — backoff waits are randomized within ±`Config.Jitter` (default 0.2), so instances
-  restarted together no longer retry in lockstep. Set `Jitter: 0` for deterministic waits.
+- **BREAKING**: `retry` — `DefaultConfig` now enables backoff jitter within ±0.2, so
+  instances restarted together do not retry in lockstep. Set `Jitter: 0` for the previous
+  deterministic waits.
 - `kafka` — `Probe` now checks every configured broker instead of failing on the first
   unreachable one.
 - `example/orders-service` — migrated to the v0.7.0 lifecycle: `WithStartupReadiness`
@@ -42,6 +46,11 @@ see the versioning policy in `agent.md`).
 ### Fixed
 - `http/client` — `Do` caps the response body at `WithMaxResponseSize` (default 10MB)
   instead of reading unbounded bodies into memory.
+- **BREAKING**: `kafka/consumer` — `kafka_consume_lag` changed semantics: it is now computed
+  per topic from the group's committed offsets and partition high-watermarks. Previously it
+  used `Reader.Stats()`, whose `Topic` field is empty for group readers, collapsing every
+  series into the label `topic=""` and reporting a reader-wide aggregate. Dashboards and
+  alerts grouping by the old empty label must be updated.
 - `kafka/consumer` — graceful shutdown actually completes in-flight work: `Stop` now drains
   running handlers (the internal pool is created with `WithDrainOnStop`) and commits their
   offsets on a context that survives the `Start` context's cancellation. Previously the
@@ -50,10 +59,6 @@ see the versioning policy in `agent.md`).
 - `kafka/consumer` — `Stop` works whether or not the `Start` context has been canceled: it
   cancels consumption itself before draining, mirroring the self-sufficient `Stop` contract
   of `http/server` and `grpc/server`.
-- `kafka/consumer` — `kafka_consume_lag` is now computed per topic from the group's
-  committed offsets and partition high-watermarks. Previously it used `Reader.Stats()`, whose
-  `Topic` field is empty for group readers, collapsing every series into the label `topic=""`
-  and reporting a reader-wide aggregate.
 - `kafka/producer` — `Stop` now respects its context: `Writer.Close` runs bounded by ctx
   instead of potentially blocking past the shutdown deadline.
 
