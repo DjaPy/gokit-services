@@ -190,10 +190,11 @@ of the earlier message.
 - **`slog` for logging.** `slog.Default()` out of the box, overridable per component with `WithLogger`.
 - **Prometheus by default.** Isolated registerers in tests, the default one in production.
 - **Real connections in tests.** The suite uses `httptest` and real HTTP — no transport mocks.
-- **`example/orders-service`** is a runnable microservice using the default entrypoint lifecycle. It
-  exposes an order store over REST and gRPC, confirms orders via `workerpool`, and uses a `periodic` job
-  to expire stale orders and gate `healthserver` readiness. It includes optional Postgres, Redis, and Kafka
-  backends and an htmx dashboard.
+- **`example/orders-service`** is a runnable microservice using startup readiness and ordered shutdown.
+  It exposes an order store over REST and gRPC, confirms orders via `workerpool`, and uses a `periodic` job
+  to expire stale orders and gate `healthserver` readiness. With PostgreSQL enabled, schema preparation
+  finishes before the API listeners open. The example includes optional Redis and Kafka backends and an
+  htmx dashboard.
 
 ## Development
 

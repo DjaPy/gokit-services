@@ -53,6 +53,13 @@ see the versioning policy in `agent.md`).
 - `kafka/producer` — `Stop` now respects its context: `Writer.Close` runs bounded by ctx
   instead of potentially blocking past the shutdown deadline.
 
+- `example/orders-service` — migrated to the v0.7.0 lifecycle: `WithStartupReadiness`
+  with an application readiness gate (`starting/serving/draining`), `WithShutdownGroups`
+  for ordered shutdown, and `RunWithResult` for signal/cause reporting. With PostgreSQL
+  enabled, schema preparation completes before API listeners open (`backendResource`
+  initialize hooks), and worker tasks run with their own timeout decoupled from pool
+  shutdown.
+
 ## [0.7.0] - 2026-11-24
 
 ### Added

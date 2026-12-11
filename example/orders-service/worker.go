@@ -9,6 +9,8 @@ import (
 	"github.com/DjaPy/gokit-services/pkg/workerpool"
 )
 
+const orderTaskTimeout = 2 * time.Second
+
 // OrderProcessor asynchronously "processes" newly created orders — in a
 // real system this would reserve inventory, charge payment, and send a
 // confirmation email. Processing runs on a bounded workerpool.Pool so a
@@ -40,7 +42,9 @@ func (p *OrderProcessor) Pool() *workerpool.Pool { return p.pool }
 // that as their own backpressure signal.
 func (p *OrderProcessor) Enqueue(ctx context.Context, orderID string) error {
 	if err := p.pool.Submit(ctx, func(taskCtx context.Context) {
-		p.process(taskCtx, orderID)
+		workCtx, cancel := context.WithTimeout(context.WithoutCancel(taskCtx), orderTaskTimeout)
+		defer cancel()
+		p.process(workCtx, orderID)
 	}); err != nil {
 		return fmt.Errorf("enqueue order %s: %w", orderID, err)
 	}
