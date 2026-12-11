@@ -65,19 +65,23 @@ func saslMechanism(cfg TLSSASLConfig) (sasl.Mechanism, error) {
 	}
 }
 
-// Probe checks broker connectivity by dialing the first broker and closing
-// the connection immediately. It is a real connectivity check, not an
-// assertion that a client was constructed without error.
+// Probe checks broker connectivity by dialing each broker in order and
+// closing the connection immediately. It is a real connectivity check, not
+// an assertion that a client was constructed without error.
 func Probe(ctx context.Context, brokers []string, dialer *kafka.Dialer) error {
 	if len(brokers) == 0 {
 		return errors.New("kafkanet: no brokers configured")
 	}
 
-	conn, err := dialer.DialContext(ctx, "tcp", brokers[0])
-	if err != nil {
-		return fmt.Errorf("kafkanet: probe %s: %w", brokers[0], err)
+	var errs []error
+	for _, broker := range brokers {
+		conn, err := dialer.DialContext(ctx, "tcp", broker)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("kafkanet: probe %s: %w", broker, err))
+			continue
+		}
+		_ = conn.Close()
+		return nil
 	}
-	defer conn.Close()
-
-	return nil
+	return errors.Join(errs...)
 }

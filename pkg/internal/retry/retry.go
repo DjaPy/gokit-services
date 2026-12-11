@@ -8,6 +8,7 @@ package retry
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"time"
 )
 
@@ -16,6 +17,7 @@ type Config struct {
 	MaxAttempts int
 	BackoffMin  time.Duration
 	BackoffMax  time.Duration
+	Jitter      float64
 }
 
 // DefaultConfig returns a reasonable default retry policy.
@@ -24,10 +26,22 @@ func DefaultConfig() Config {
 		MaxAttempts: 10,
 		BackoffMin:  500 * time.Millisecond,
 		BackoffMax:  30 * time.Second,
+		Jitter:      0.2,
 	}
 }
 
 const backoffMultiplier = 1.5
+
+func jittered(d time.Duration, fraction float64) time.Duration {
+	if fraction <= 0 {
+		return d
+	}
+	if fraction > 1 {
+		fraction = 1
+	}
+	delta := time.Duration(float64(d) * fraction)
+	return d - delta + time.Duration(rand.Int64N(int64(2*delta)+1)) //nolint:gosec // jitter does not need crypto randomness
+}
 
 // Do calls connect until it succeeds, ctx is canceled, or cfg.MaxAttempts is
 // exhausted. Between attempts it waits with exponential backoff starting at
@@ -57,7 +71,7 @@ func Do[T any](ctx context.Context, cfg Config, connect func(context.Context) (T
 		select {
 		case <-ctx.Done():
 			return zero, fmt.Errorf("retry: context canceled after %d attempts: %w", attempt, ctx.Err())
-		case <-time.After(backoff):
+		case <-time.After(jittered(backoff, cfg.Jitter)):
 		}
 
 		backoff = min(time.Duration(float64(backoff)*backoffMultiplier), cfg.BackoffMax)

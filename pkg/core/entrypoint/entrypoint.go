@@ -20,15 +20,6 @@ type hookFn func(ctx context.Context) error
 
 const defaultShutdownTimeout = 60 * time.Second
 
-func runHooks(ctx context.Context, hooks []hookFn) error {
-	for _, h := range hooks {
-		if err := h(ctx); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // Entrypoint manages the lifecycle of a set of services.
 type Entrypoint struct {
 	services                []service.Service
@@ -282,23 +273,12 @@ func (e *Entrypoint) startGroup(
 }
 
 func (e *Entrypoint) stopGroups(ctx context.Context, groups []*runningGroup, serviceCount int) error {
-	grouped := len(e.shutdownGroups) > 0
 	cleanupCtx := context.WithoutCancel(ctx)
 	var shutdownErrs []error
-	if grouped {
-		shutdownErrs = append(shutdownErrs, e.runBoundedShutdownHooks(cleanupCtx, "pre-stop", e.onPreStop))
-	} else {
-		groups[0].cancel()
-	}
+	shutdownErrs = append(shutdownErrs, e.runBoundedShutdownHooks(cleanupCtx, "pre-stop", e.onPreStop))
 
 	stopCtx, cancel := context.WithTimeout(cleanupCtx, e.shutdownTimeout)
 	defer cancel()
-	if !grouped {
-		if err := runHooks(stopCtx, e.onPreStop); err != nil {
-			e.logger.Error("pre-stop hook error", "error", err)
-			shutdownErrs = append(shutdownErrs, fmt.Errorf("pre-stop hook: %w", err))
-		}
-	}
 
 	stopErrs := make(chan error, serviceCount)
 	for _, group := range groups {
@@ -314,12 +294,7 @@ func (e *Entrypoint) stopGroups(ctx context.Context, groups []*runningGroup, ser
 		shutdownErrs = append(shutdownErrs, fmt.Errorf("stopping services: %w", err))
 	}
 
-	if grouped {
-		shutdownErrs = append(shutdownErrs, e.runBoundedShutdownHooks(cleanupCtx, "post-stop", e.onPostStop))
-	} else if err := runHooks(context.Background(), e.onPostStop); err != nil {
-		e.logger.Error("post-stop hook error", "error", err)
-		shutdownErrs = append(shutdownErrs, fmt.Errorf("post-stop hook: %w", err))
-	}
+	shutdownErrs = append(shutdownErrs, e.runBoundedShutdownHooks(cleanupCtx, "post-stop", e.onPostStop))
 
 	for {
 		select {

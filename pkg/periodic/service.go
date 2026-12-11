@@ -58,15 +58,15 @@ func (s *Service) Start(ctx context.Context) error {
 }
 
 func (s *Service) StartWithReady(ctx context.Context, ready func()) error {
+	ticker := time.NewTicker(s.interval)
+	defer ticker.Stop()
+	ready()
+
 	if s.immediateStart {
 		if err := s.fn(ctx); err != nil {
 			s.logger.Error("periodic fn error", slog.Any("error", err))
 		}
 	}
-
-	ticker := time.NewTicker(s.interval)
-	defer ticker.Stop()
-	ready()
 
 	if s.overlapping {
 		return s.runOverlapping(ctx, ticker)

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/segmentio/kafka-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -239,7 +240,159 @@ func TestConsumer_StopIdempotent(t *testing.T) {
 		return c.Probe(context.Background()) == nil
 	}, startTimeout, pollInterval)
 
+	cancel()
+
 	require.NoError(t, c.Stop(context.Background()))
 	require.NoError(t, c.Stop(context.Background()))
 	require.NoError(t, c.Stop(context.Background()))
+}
+
+// TestConsumer_StopCommitsInFlightHandler verifies that a handler finishing
+// after the Start context is canceled still commits its offset, so the
+// message is not redelivered to the next consumer in the group.
+func TestConsumer_StopCommitsInFlightHandler(t *testing.T) {
+	consumeTimeout := 45 * time.Second
+	brokers := testBrokers(t)
+	topic := uniqueName(t, "topic")
+	group := uniqueName(t, "group")
+	inflightValue := []byte("inflight-commit")
+
+	createTopic(t, brokers, topic)
+	write := func(value []byte) {
+		w := &kafka.Writer{
+			Addr:      kafka.TCP(brokers...),
+			Topic:     topic,
+			Balancer:  &kafka.Hash{},
+			Transport: &kafka.Transport{},
+		}
+		defer w.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		require.NoError(t, w.WriteMessages(ctx, kafka.Message{Value: value}))
+	}
+	write(inflightValue)
+
+	handlerStarted := make(chan struct{}, 1)
+	handlerDone := make(chan struct{}, 1)
+	c := New(brokers, group, WithPrometheusRegisterer(prometheus.NewRegistry()))
+	c.Handle(topic, func(ctx context.Context, _ Message) error {
+		handlerStarted <- struct{}{}
+		<-ctx.Done()
+		time.Sleep(200 * time.Millisecond)
+		handlerDone <- struct{}{}
+		return nil
+	})
+
+	startCtx, cancelStart := context.WithCancel(context.Background())
+	go c.Start(startCtx) //nolint:errcheck // failure surfaces as a missing handler invocation below
+
+	select {
+	case <-handlerStarted:
+	case <-time.After(consumeTimeout):
+		cancelStart()
+		t.Fatal("handler was never invoked")
+	}
+
+	cancelStart()
+	<-handlerDone
+
+	stopCtx, cancelStop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelStop()
+	require.NoError(t, c.Stop(stopCtx))
+
+	received := make(chan Message, 16)
+	second := New(brokers, group, WithPrometheusRegisterer(prometheus.NewRegistry()))
+	second.Handle(topic, func(_ context.Context, msg Message) error {
+		received <- msg
+		return nil
+	})
+
+	secondCtx, cancelSecond := context.WithCancel(context.Background())
+	defer cancelSecond()
+	go second.Start(secondCtx) //nolint:errcheck // failure surfaces as a missing message below
+
+	time.Sleep(3 * time.Second)
+	write([]byte("after-restart"))
+
+	select {
+	case msg := <-received:
+		assert.Equal(t, []byte("after-restart"), msg.Value)
+	case <-time.After(consumeTimeout):
+		t.Fatal("second consumer did not receive the post-restart message")
+	}
+
+	select {
+	case msg := <-received:
+		t.Fatalf("message %q was redelivered after shutdown", msg.Value)
+	case <-time.After(3 * time.Second):
+	}
+}
+
+func TestConsumer_LagMetricPerTopic(t *testing.T) {
+	consumeTimeout := 45 * time.Second
+	brokers := testBrokers(t)
+	topic := uniqueName(t, "topic")
+	group := uniqueName(t, "group")
+	appName := "lag-test-app"
+
+	createTopic(t, brokers, topic)
+	writeMessage(t, brokers, topic, nil, []byte("one"))
+	writeMessage(t, brokers, topic, nil, []byte("two"))
+
+	write := func(value []byte) {
+		w := &kafka.Writer{
+			Addr:      kafka.TCP(brokers...),
+			Topic:     topic,
+			Balancer:  &kafka.Hash{},
+			Transport: &kafka.Transport{},
+		}
+		defer w.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		require.NoError(t, w.WriteMessages(ctx, kafka.Message{Value: value}))
+	}
+
+	received := make(chan struct{}, 2)
+	blocked := make(chan struct{})
+	c := New(brokers, group,
+		WithPrometheusRegisterer(prometheus.NewRegistry()),
+		WithAppName(appName),
+		WithMetricsInterval(200*time.Millisecond),
+	)
+	c.Handle(topic, func(_ context.Context, msg Message) error {
+		if string(msg.Value) == "blocked" {
+			blocked <- struct{}{}
+			select {}
+		}
+		received <- struct{}{}
+		return nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Start(ctx) //nolint:errcheck // failure surfaces as a missing message below
+
+	require.Eventually(t, func() bool {
+		return len(received) == 2
+	}, consumeTimeout, 50*time.Millisecond)
+
+	lagGauge := c.consumeLag.WithLabelValues(appName, topic)
+	require.Eventually(t, func() bool {
+		return gaugeValue(t, lagGauge) == 0
+	}, consumeTimeout, 50*time.Millisecond)
+
+	write([]byte("blocked"))
+	<-blocked
+	require.Eventually(t, func() bool {
+		return gaugeValue(t, lagGauge) == 1
+	}, consumeTimeout, 50*time.Millisecond)
+}
+
+func gaugeValue(t *testing.T, g prometheus.Gauge) float64 {
+	t.Helper()
+	ch := make(chan prometheus.Metric, 1)
+	g.Collect(ch)
+	var model dto.Metric
+	require.NoError(t, (<-ch).Write(&model))
+	return model.GetGauge().GetValue()
 }

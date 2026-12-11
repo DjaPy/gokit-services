@@ -2,7 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -24,6 +28,9 @@ const (
 	orderProcessDelay = 300 * time.Millisecond
 	cleanupInterval   = 5 * time.Second
 	staleAfter        = 10 * time.Second
+	startupTimeout    = 15 * time.Second
+	shutdownTimeout   = 10 * time.Second
+	readinessDrain    = time.Second
 
 	bindHost = "0.0.0.0"   // servers bind all interfaces
 	dialHost = "127.0.0.1" // in-process clients dial loopback
@@ -33,6 +40,23 @@ const (
 	healthPort    = 8082
 	dashboardPort = 8090
 )
+
+const (
+	starting uint32 = iota
+	serving
+	draining
+)
+
+type lifecycleReadiness struct {
+	state atomic.Uint32
+}
+
+func (r *lifecycleReadiness) Probe(context.Context) error {
+	if r.state.Load() == serving {
+		return nil
+	}
+	return errors.New("orders-service is starting or draining")
+}
 
 func main() {
 	registry := prometheus.NewRegistry()
@@ -57,50 +81,64 @@ func main() {
 	)
 	dashboardSrv := serverkit.NewHTTPServer(bindHost, dashboardPort, "orders-service-dashboard", dashboard.Mux(), registry)
 
-	healthOpts := make([]healthserver.Option, 0, 5+len(backend.Optional))
+	readiness := &lifecycleReadiness{}
+	probers := backend.Probers()
+	healthOpts := make([]healthserver.Option, 0, 6+len(probers))
 	healthOpts = append(healthOpts,
 		healthserver.WithHost(bindHost),
 		healthserver.WithPort(healthPort),
 		healthserver.WithAppName("orders-service"),
+		healthserver.WithProber(readiness),
 		healthserver.WithProber(cleanup),
 		healthserver.WithPrometheusRegisterer(registry),
 	)
-	for _, s := range backend.Optional {
-		healthOpts = append(healthOpts, healthserver.WithProber(s))
+	for _, prober := range probers {
+		healthOpts = append(healthOpts, healthserver.WithProber(prober))
 	}
 	healthSrv := healthserver.New(healthOpts...)
 
-	svcs := make([]service.Service, 0, 7+len(backend.Optional))
-	svcs = append(svcs,
-		httpSrv,
-		grpcSrv,
-		healthSrv,
-		dashboardSrv,
-		grpcClient,
-		processor.Pool(),
-		cleanup.Service(cleanupInterval),
-	)
-	for _, s := range backend.Optional {
-		svcs = append(svcs, s)
+	workers := []service.Service{processor.Pool(), cleanup.Service(cleanupInterval)}
+	if backend.Consumer != nil {
+		workers = append(workers, backend.Consumer)
 	}
-
 	ep := entrypoint.New(
-		entrypoint.WithServices(svcs...),
-		entrypoint.WithShutdownTimeout(10*time.Second),
-		entrypoint.WithPostStart(func(ctx context.Context) error {
-			if err := backend.Prepare(ctx); err != nil {
-				return err //nolint:wrapcheck // Prepare already wraps with context
+		entrypoint.WithStartupReadiness(startupTimeout),
+		entrypoint.WithFailOnUnexpectedExit(),
+		entrypoint.WithShutdownTimeout(shutdownTimeout),
+		entrypoint.WithShutdownGroups(
+			[]service.Service{backend.AfterReady(dashboardSrv)},
+			[]service.Service{backend.AfterReady(httpSrv), backend.AfterReady(grpcSrv), grpcClient},
+			workers,
+			backend.Resources(),
+			[]service.Service{healthSrv},
+		),
+		entrypoint.WithPostStart(func(context.Context) error {
+			if readiness.state.CompareAndSwap(starting, serving) {
+				slog.Info("orders-service started",
+					"dashboard", "http://"+serverkit.Addr(dialHost, dashboardPort),
+					"http_addr", httpSrv.Addr(),
+					"grpc_addr", grpcSrv.Addr(),
+					"health_addr", "http://"+healthAddr,
+				)
 			}
-			slog.Info("orders-service ready",
-				"dashboard", "http://"+serverkit.Addr(dialHost, dashboardPort),
-				"http_addr", httpSrv.Addr(),
-				"grpc_addr", grpcSrv.Addr(),
-				"health_addr", "http://"+healthAddr,
-			)
 			return nil
 		}),
+		entrypoint.WithPreStop(func(ctx context.Context) error {
+			if readiness.state.Swap(draining) != serving {
+				return nil
+			}
+			select {
+			case <-time.After(readinessDrain):
+				return nil
+			case <-ctx.Done():
+				return fmt.Errorf("wait for traffic to drain: %w", ctx.Err())
+			}
+		}),
 	)
-	if err := ep.Run(context.Background()); err != nil {
-		slog.Info("orders-service stopped", "cause", err)
+	result := ep.RunWithResult(context.Background())
+	if err := errors.Join(result.Cause, result.ShutdownErr); err != nil {
+		slog.Error("orders-service failed", "error", err)
+		os.Exit(1)
 	}
+	slog.Info("orders-service stopped", "signal", result.Signal)
 }

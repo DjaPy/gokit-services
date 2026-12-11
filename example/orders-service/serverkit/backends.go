@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -23,7 +22,6 @@ import (
 
 const (
 	defaultPostgresDSN = "postgresql://gokit:gokit@localhost:5432/gokit_test" //nolint:gosec // non-secret local dev default
-	dbConnectTimeout   = 15 * time.Second
 
 	defaultRedisDSN     = "redis://localhost:6379/0"
 	defaultKafkaBrokers = "localhost:9092"
@@ -32,26 +30,56 @@ const (
 	appName = "orders-service"
 )
 
-// ManagedService is implemented by every optional infrastructure backend
-// (dbservice, redisservice, kafka producer/consumer): each is a lifecycle
-// Service and a readiness Prober, so callers can register them uniformly.
-type ManagedService interface {
-	service.Service
+type lifecycleService interface {
+	service.ReadyService
+	service.Shutdown
+}
+
+type backendService interface {
+	lifecycleService
 	service.Prober
 }
 
-// Backends is the composed order store together with every optional
-// infrastructure service enabled by an env flag. Store is what the API and
-// worker layers use; Optional is registered into the entrypoint lifecycle and
-// readiness probes by the caller.
 type Backends struct {
 	Store    orders.Store
-	Optional []ManagedService
+	Consumer *consumer.Consumer
 
-	pg        *store.PostgresStore
-	db        *dbservice.Service
-	ready     chan struct{}
-	readyOnce sync.Once
+	resources []*backendResource
+}
+
+type backendResource struct {
+	backendService
+	initialize func(context.Context) error
+	ready      chan struct{}
+}
+
+func (r *backendResource) Start(ctx context.Context) error {
+	return r.StartWithReady(ctx, func() {})
+}
+
+func (r *backendResource) StartWithReady(ctx context.Context, ready func()) error {
+	serviceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var initErr error
+	err := r.backendService.StartWithReady(serviceCtx, func() {
+		if r.initialize != nil {
+			initErr = r.initialize(serviceCtx)
+			if initErr != nil {
+				cancel()
+				return
+			}
+		}
+		close(r.ready)
+		ready()
+	})
+	if initErr != nil {
+		return fmt.Errorf("initialize backend: %w", initErr)
+	}
+	if err != nil {
+		return fmt.Errorf("start backend: %w", err)
+	}
+	return nil
 }
 
 // NewBackends composes the order store from its base backend (ORDERS_STORE)
@@ -60,17 +88,17 @@ type Backends struct {
 // With no flags set it returns the dependency-free in-memory store, so
 // `go run` works out of the box.
 func NewBackends(registry prometheus.Registerer) *Backends {
-	b := &Backends{ready: make(chan struct{})}
+	b := &Backends{}
 
 	if os.Getenv("ORDERS_STORE") == "postgres" {
 		dsn := envOr("ORDERS_POSTGRES_DSN", defaultPostgresDSN)
-		b.db = dbservice.New(dsn,
+		db := dbservice.New(dsn,
 			dbservice.WithAppName(appName),
 			dbservice.WithPrometheusRegisterer(registry),
 		)
-		b.pg = store.NewPostgresStore(b.db)
-		b.Store = b.pg
-		b.Optional = append(b.Optional, b.db)
+		pg := store.NewPostgresStore(db)
+		b.Store = pg
+		b.addResource(db, pg.EnsureSchema)
 		slog.Info("orders-service store backend", "backend", "postgres")
 	} else {
 		b.Store = orders.NewInMemoryStore()
@@ -84,7 +112,7 @@ func NewBackends(registry prometheus.Registerer) *Backends {
 			redisservice.WithPrometheusRegisterer(registry),
 		)
 		b.Store = store.NewCachingStore(b.Store, redis, cacheTTL)
-		b.Optional = append(b.Optional, redis)
+		b.addResource(redis, nil)
 		slog.Info("orders-service cache backend", "backend", "redis")
 	}
 
@@ -101,48 +129,76 @@ func NewBackends(registry prometheus.Registerer) *Backends {
 			consumer.WithPrometheusRegisterer(registry),
 		)
 		cons.Handle(orders.OrdersEventsTopic, logOrderEvent)
-		b.Optional = append(b.Optional, prod, cons)
+		b.addResource(prod, nil)
+		b.Consumer = cons
 		slog.Info("orders-service event backend", "backend", "kafka")
 	}
 
 	return b
 }
 
-// Prepare makes the backend usable and then signals readiness: it waits
-// (bounded by dbConnectTimeout) for dbservice to finish its retrying connect,
-// ensures the orders schema exists (a no-op for the in-memory backend), and on
-// success unblocks WaitReady waiters. It is idempotent — repeated calls signal
-// readiness at most once. Call it from entrypoint's PostStart.
-func (b *Backends) Prepare(ctx context.Context) error {
-	if b.pg != nil && b.db != nil {
-		waitCtx, cancel := context.WithTimeout(ctx, dbConnectTimeout)
-		defer cancel()
-		for b.db.Pool() == nil {
-			select {
-			case <-waitCtx.Done():
-				return fmt.Errorf("waiting for postgres connection: %w", waitCtx.Err())
-			case <-time.After(50 * time.Millisecond):
-			}
-		}
-		if err := b.pg.EnsureSchema(ctx); err != nil {
-			return fmt.Errorf("ensure postgres schema: %w", err)
+func (b *Backends) addResource(svc backendService, initialize func(context.Context) error) {
+	b.resources = append(b.resources, &backendResource{
+		backendService: svc,
+		initialize:     initialize,
+		ready:          make(chan struct{}),
+	})
+}
+
+func (b *Backends) Resources() []service.Service {
+	resources := make([]service.Service, 0, len(b.resources))
+	for _, resource := range b.resources {
+		resources = append(resources, resource)
+	}
+	return resources
+}
+
+func (b *Backends) Probers() []service.Prober {
+	probers := make([]service.Prober, 0, len(b.resources)+1)
+	for _, resource := range b.resources {
+		probers = append(probers, resource)
+	}
+	if b.Consumer != nil {
+		probers = append(probers, b.Consumer)
+	}
+	return probers
+}
+
+func (b *Backends) WaitReady(ctx context.Context) error {
+	for _, resource := range b.resources {
+		select {
+		case <-resource.ready:
+		case <-ctx.Done():
+			return fmt.Errorf("wait for backend readiness: %w", ctx.Err())
 		}
 	}
-	b.readyOnce.Do(func() { close(b.ready) })
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("wait for backend readiness: %w", err)
+	}
 	return nil
 }
 
-// WaitReady blocks until Prepare has completed (the backend is connected and
-// its schema exists) or ctx is done. Background jobs like the cleanup sweep use
-// it to avoid running against a store that is still connecting. After Prepare
-// has run it returns immediately.
-func (b *Backends) WaitReady(ctx context.Context) error {
-	select {
-	case <-b.ready:
-		return nil
-	case <-ctx.Done():
-		return fmt.Errorf("wait ready: %w", ctx.Err())
+type afterReadyService struct {
+	lifecycleService
+	backends *Backends
+}
+
+func (b *Backends) AfterReady(svc lifecycleService) service.ReadyService {
+	return &afterReadyService{lifecycleService: svc, backends: b}
+}
+
+func (s *afterReadyService) Start(ctx context.Context) error {
+	return s.StartWithReady(ctx, func() {})
+}
+
+func (s *afterReadyService) StartWithReady(ctx context.Context, ready func()) error {
+	if err := s.backends.WaitReady(ctx); err != nil {
+		return err
 	}
+	if err := s.lifecycleService.StartWithReady(ctx, ready); err != nil {
+		return fmt.Errorf("start dependent service: %w", err)
+	}
+	return nil
 }
 
 func logOrderEvent(_ context.Context, msg consumer.Message) error {

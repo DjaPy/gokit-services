@@ -12,6 +12,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	grpclib "google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/status"
 
 	"github.com/DjaPy/gokit-services/pkg/internal/prom"
@@ -197,7 +198,9 @@ func (s *monitoredClientStream) RecvMsg(m any) error {
 }
 
 // Start establishes the gRPC connection and blocks until ctx is canceled.
-// The connection is NOT closed by Start — call Stop for cleanup.
+// It does not return until the connection is actually ready (or fails), so
+// startup readiness reflects real connectivity. The connection is NOT closed
+// by Start — call Stop for cleanup.
 func (c *Client) Start(ctx context.Context) error {
 	return c.StartWithReady(ctx, func() {})
 }
@@ -210,11 +213,51 @@ func (c *Client) StartWithReady(ctx context.Context, ready func()) error {
 	c.mu.Lock()
 	c.conn = conn
 	c.mu.Unlock()
+
+	// The connection is lazy: without Connect it is only established on the
+	// first RPC. Force it now so ready() means the server is reachable.
+	go conn.Connect()
+	for {
+		state := conn.GetState()
+		if state == connectivity.Ready {
+			break
+		}
+		if state == connectivity.Shutdown {
+			return fmt.Errorf("grpc client: connect %s: connection is shut down", c.target)
+		}
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("grpc client: connect %s: %w", c.target, err)
+		}
+		if !conn.WaitForStateChange(ctx, state) {
+			return fmt.Errorf("grpc client: connect %s: %w", c.target, ctx.Err())
+		}
+	}
+
 	c.logger.Info("gRPC client connected", slog.String("target", c.target))
 	ready()
 
 	<-ctx.Done()
 	return nil
+}
+
+// Probe implements service.Prober: it verifies the connection is up.
+func (c *Client) Probe(ctx context.Context) error {
+	c.mu.RLock()
+	conn := c.conn
+	c.mu.RUnlock()
+
+	if conn == nil {
+		return errors.New("grpc client: not started")
+	}
+	switch conn.GetState() {
+	case connectivity.Ready:
+		return nil
+	case connectivity.Idle:
+		go conn.Connect()
+		return errors.New("grpc client: connection is idle, connecting")
+	default:
+		return fmt.Errorf("grpc client: connection state %s", conn.GetState())
+	}
 }
 
 // Stop implements service.Shutdown. It closes the connection; if ctx expires

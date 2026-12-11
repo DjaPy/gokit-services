@@ -64,12 +64,14 @@ type Consumer struct {
 	logger          *slog.Logger
 	registerer      prometheus.Registerer
 
-	mu        sync.RWMutex
-	topics    map[string]Handler
-	reader    *kafka.Reader
-	pool      *workerpool.Pool
-	started   atomic.Bool
-	closeOnce sync.Once
+	mu            sync.RWMutex
+	topics        map[string]Handler
+	reader        *kafka.Reader
+	pool          *workerpool.Pool
+	cancelRun     context.CancelFunc
+	cancelCommits context.CancelFunc
+	started       atomic.Bool
+	closeOnce     sync.Once
 
 	consumedTotal   *prometheus.CounterVec
 	consumeErrors   *prometheus.CounterVec
@@ -185,7 +187,7 @@ func (c *Consumer) initMetrics() {
 	c.consumeLag = prom.RegisterOrReuse(c.registerer, prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "kafka_consume_lag",
-			Help: "Consumer lag as reported by the reader (polled snapshot).",
+			Help: "Consumer group lag per topic: high watermark minus committed offset, summed over partitions.",
 		},
 		[]string{"kafka_service", "topic"},
 	))
@@ -224,22 +226,41 @@ func (c *Consumer) StartWithReady(ctx context.Context, ready func()) error {
 		MaxBytes:    readerMaxBytes,
 		MaxWait:     readerMaxWait,
 	})
-	pool := workerpool.New(c.poolSize, workerpool.WithLogger(c.logger))
+	// commitCtx outlives ctx: handlers still draining in Stop must be able
+	// to commit their offsets after ctx is canceled.
+	commitCtx, cancelCommits := context.WithCancel(context.WithoutCancel(ctx))
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	defer cancelCommits()
+
+	pool := workerpool.New(c.poolSize, workerpool.WithDrainOnStop(), workerpool.WithLogger(c.logger))
 
 	c.mu.Lock()
 	c.reader = reader
 	c.pool = pool
+	c.cancelRun = cancelRun
+	c.cancelCommits = cancelCommits
 	c.mu.Unlock()
 	c.started.Store(true)
 	c.logger.Info("kafkaconsumer: connected", "group", c.consumerGroup, "topics", topicList)
 
+	lagClient := &kafka.Client{
+		Addr: kafka.TCP(c.brokers...),
+		Transport: &kafka.Transport{
+			Dial: dialer.DialFunc,
+			SASL: dialer.SASLMechanism,
+			TLS:  dialer.TLS,
+		},
+		Timeout: 10 * time.Second,
+	}
+
 	var wg sync.WaitGroup
 
-	wg.Go(func() { _ = pool.Start(ctx) })
-	wg.Go(func() { c.pollLag(ctx, reader) })
+	wg.Go(func() { _ = pool.Start(runCtx) })
+	wg.Go(func() { c.pollLag(runCtx, lagClient, topicList) })
 
 	ready()
-	c.consume(ctx, reader, pool)
+	c.consume(runCtx, commitCtx, reader, pool)
 
 	wg.Wait()
 	return nil
@@ -263,10 +284,11 @@ func (c *Consumer) handlerFor(topic string) (Handler, bool) {
 	return h, ok
 }
 
-// pollLag samples reader statistics on an interval. kafka-go exposes lag as
-// a snapshot rather than an event stream, so it is polled like the pgxpool
-// stats in dbservice.
-func (c *Consumer) pollLag(ctx context.Context, reader *kafka.Reader) {
+// pollLag reports the consumer group lag per topic: the sum over partitions
+// of high-watermark minus committed offset. Reader.Stats() cannot be used
+// here — its Topic field is empty for group readers, so every label would
+// collapse into "".
+func (c *Consumer) pollLag(ctx context.Context, client *kafka.Client, topics []string) {
 	ticker := time.NewTicker(c.metricsInterval)
 	defer ticker.Stop()
 
@@ -275,15 +297,68 @@ func (c *Consumer) pollLag(ctx context.Context, reader *kafka.Reader) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			stats := reader.Stats()
-			c.consumeLag.WithLabelValues(c.appName, stats.Topic).Set(float64(stats.Lag))
+			for _, topic := range topics {
+				lag, err := c.topicLag(ctx, client, topic)
+				if err != nil {
+					c.logger.Error("kafkaconsumer: lag", "topic", topic, "error", err)
+					continue
+				}
+				c.consumeLag.WithLabelValues(c.appName, topic).Set(lag)
+			}
 		}
 	}
 }
 
+func (c *Consumer) topicLag(ctx context.Context, client *kafka.Client, topic string) (float64, error) {
+	metadata, err := client.Metadata(ctx, &kafka.MetadataRequest{Topics: []string{topic}})
+	if err != nil {
+		return 0, fmt.Errorf("metadata: %w", err)
+	}
+	if len(metadata.Topics) == 0 {
+		return 0, fmt.Errorf("no metadata for topic")
+	}
+	commitReq := kafka.OffsetFetchRequest{
+		Addr:    kafka.TCP(c.brokers...),
+		GroupID: c.consumerGroup,
+		Topics:  map[string][]int{},
+	}
+	offsetReq := kafka.ListOffsetsRequest{
+		Addr:   kafka.TCP(c.brokers...),
+		Topics: map[string][]kafka.OffsetRequest{},
+	}
+	for _, partition := range metadata.Topics[0].Partitions {
+		commitReq.Topics[topic] = append(commitReq.Topics[topic], partition.ID)
+		offsetReq.Topics[topic] = append(offsetReq.Topics[topic], kafka.LastOffsetOf(partition.ID))
+	}
+
+	committed, err := client.OffsetFetch(ctx, &commitReq)
+	if err != nil {
+		return 0, fmt.Errorf("offset fetch: %w", err)
+	}
+	committedOffsets := make(map[int]int64, len(committed.Topics[topic]))
+	for _, p := range committed.Topics[topic] {
+		committedOffsets[p.Partition] = p.CommittedOffset
+	}
+
+	last, err := client.ListOffsets(ctx, &offsetReq)
+	if err != nil {
+		return 0, fmt.Errorf("list offsets: %w", err)
+	}
+
+	var lag float64
+	for _, partition := range last.Topics[topic] {
+		committedOffset, ok := committedOffsets[partition.Partition]
+		if !ok || committedOffset < 0 {
+			continue
+		}
+		lag += float64(max(partition.LastOffset-committedOffset, 0))
+	}
+	return lag, nil
+}
+
 // consume fetches messages until ctx is canceled or the reader is closed,
 // dispatching each one to its handler through the worker pool.
-func (c *Consumer) consume(ctx context.Context, reader *kafka.Reader, pool *workerpool.Pool) {
+func (c *Consumer) consume(ctx, commitCtx context.Context, reader *kafka.Reader, pool *workerpool.Pool) {
 	for {
 		msg, err := reader.FetchMessage(ctx)
 		if err != nil {
@@ -301,7 +376,7 @@ func (c *Consumer) consume(ctx context.Context, reader *kafka.Reader, pool *work
 
 		handler, ok := c.handlerFor(msg.Topic)
 		if !ok {
-			if errCommit := reader.CommitMessages(ctx, msg); errCommit != nil {
+			if errCommit := reader.CommitMessages(commitCtx, msg); errCommit != nil {
 				c.logger.Error("kafkaconsumer: commit unhandled topic", "topic", msg.Topic, "error", errCommit)
 			}
 			continue
@@ -309,7 +384,7 @@ func (c *Consumer) consume(ctx context.Context, reader *kafka.Reader, pool *work
 
 		converted := toMessage(msg)
 		if err := pool.Submit(ctx, func(taskCtx context.Context) {
-			c.dispatch(ctx, taskCtx, reader, msg, converted, handler)
+			c.dispatch(commitCtx, taskCtx, reader, msg, converted, handler)
 		}); err != nil {
 			return
 		}
@@ -317,11 +392,10 @@ func (c *Consumer) consume(ctx context.Context, reader *kafka.Reader, pool *work
 }
 
 // dispatch runs handler and commits the offset only on success, so a failed
-// message is redelivered (at-least-once). The commit uses the Start context
-// rather than the task context so that it is not bound to a single task's
-// lifetime.
+// message is redelivered (at-least-once). The commit context lives until Stop
+// drains the pool, so it survives the Start context's cancellation.
 func (c *Consumer) dispatch(
-	ctx, taskCtx context.Context,
+	commitCtx, taskCtx context.Context,
 	reader *kafka.Reader,
 	raw kafka.Message,
 	msg Message,
@@ -345,7 +419,7 @@ func (c *Consumer) dispatch(
 		return
 	}
 
-	if errCommit := reader.CommitMessages(ctx, raw); errCommit != nil {
+	if errCommit := reader.CommitMessages(commitCtx, raw); errCommit != nil {
 		c.logger.Error("kafkaconsumer: commit", "topic", msg.Topic, "error", errCommit)
 		return
 	}
@@ -368,30 +442,48 @@ func toMessage(msg kafka.Message) Message {
 	}
 }
 
-// Stop implements service.Shutdown. It closes the reader and stops the
-// worker pool. Repeated calls are safe.
+// Stop implements service.Shutdown. It cancels consumption, drains in-flight
+// handlers (bounded by ctx), and closes the reader. Works whether or not the
+// Start context has been canceled. Repeated calls are safe.
 func (c *Consumer) Stop(ctx context.Context) error {
 	c.mu.RLock()
 	reader := c.reader
 	pool := c.pool
+	cancelRun := c.cancelRun
+	cancelCommits := c.cancelCommits
 	c.mu.RUnlock()
 
 	var errClose error
 	c.closeOnce.Do(func() {
-		if reader == nil {
-			return
-		}
-		if err := reader.Close(); err != nil {
-			errClose = fmt.Errorf("kafkaconsumer: close reader: %w", err)
-		}
+		errClose = drainAndClose(ctx, reader, pool, cancelRun, cancelCommits)
 	})
+	return errClose
+}
 
+func drainAndClose(
+	ctx context.Context,
+	reader *kafka.Reader,
+	pool *workerpool.Pool,
+	cancelRun, cancelCommits context.CancelFunc,
+) error {
+	if cancelRun != nil {
+		cancelRun()
+	}
+	var errs []error
 	if pool != nil {
-		if err := pool.Stop(ctx); err != nil && errClose == nil {
-			errClose = fmt.Errorf("kafkaconsumer: stop pool: %w", err)
+		if err := pool.Stop(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("kafkaconsumer: stop pool: %w", err))
 		}
 	}
-	return errClose
+	if reader != nil {
+		if err := reader.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("kafkaconsumer: close reader: %w", err))
+		}
+	}
+	if cancelCommits != nil {
+		cancelCommits()
+	}
+	return errors.Join(errs...)
 }
 
 // Probe implements service.Prober. It dials a broker to verify connectivity.

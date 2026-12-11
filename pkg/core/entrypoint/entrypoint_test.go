@@ -476,6 +476,54 @@ func TestRunIgnoresCleanupFailureOnProgrammaticShutdown(t *testing.T) {
 	assert.True(t, svc.stopped.Load())
 }
 
+// TestPreStopRunsBeforeServiceContextCancel verifies that in the default
+// (non-grouped) mode PreStop hooks run while service contexts are still
+// alive, matching the grouped mode.
+func TestPreStopRunsBeforeServiceContextCancel(t *testing.T) {
+	testCtx, cancelTest := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelTest()
+
+	svc := &groupedService{lifetime: make(chan context.Context, 1), stop: func(context.Context) error {
+		return nil
+	}}
+	started := make(chan struct{})
+	preStopEntered := make(chan struct{})
+	preStopGate := make(chan struct{})
+	releasePreStop := sync.OnceFunc(func() { close(preStopGate) })
+	defer releasePreStop()
+
+	ep := entrypoint.New(
+		noSignals,
+		entrypoint.WithServices(svc),
+		entrypoint.WithShutdownTimeout(3*time.Second),
+		entrypoint.WithPostStart(func(context.Context) error {
+			close(started)
+			return nil
+		}),
+		entrypoint.WithPreStop(func(context.Context) error {
+			close(preStopEntered)
+			<-preStopGate
+			return nil
+		}),
+	)
+	done := make(chan error, 1)
+	go func() { done <- ep.Run(testCtx) }()
+
+	awaitGroupEvent(t, testCtx, started)
+	svcCtx := <-svc.lifetime
+	ep.Shutdown()
+	awaitGroupEvent(t, testCtx, preStopEntered)
+	require.NoError(t, svcCtx.Err(), "service context must stay alive while PreStop runs")
+
+	releasePreStop()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-testCtx.Done():
+		t.Fatal("Run did not return after shutdown")
+	}
+}
+
 type groupedService struct {
 	lifetime   chan context.Context
 	waitToExit <-chan struct{}

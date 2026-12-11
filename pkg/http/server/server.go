@@ -80,7 +80,9 @@ func WithReadHeaderTimeout(d time.Duration) Option {
 	return func(s *Server) { s.readHeaderTimeout = d }
 }
 
-// WithWriteTimeout sets the HTTP write timeout. Default: 10s.
+// WithWriteTimeout sets the HTTP write timeout. Default: 0 (no timeout) so
+// streaming responses (SSE, long polling) are not cut off; slow-reader
+// protection comes from ReadHeaderTimeout. Set it explicitly for plain APIs.
 func WithWriteTimeout(d time.Duration) Option {
 	return func(s *Server) { s.writeTimeout = d }
 }
@@ -119,7 +121,6 @@ func NewServer(handler http.Handler, opts ...Option) *Server {
 		port:              8080,
 		readTimeout:       5 * time.Second,
 		readHeaderTimeout: 5 * time.Second,
-		writeTimeout:      10 * time.Second,
 		idleTimeout:       120 * time.Second,
 		logger:            slog.Default(),
 		handler:           handler,
@@ -223,15 +224,19 @@ func (rw *responseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 // buildMiddleware wraps the user handler with metrics collection and panic recovery.
 func (s *Server) buildMiddleware() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		inflightPattern := r.Pattern
+		// r.Pattern is empty for requests not matched by a Go 1.22+ ServeMux,
+		// which would collapse all such requests into a single "" label.
+		pattern := r.Pattern
+		if pattern == "" {
+			pattern = r.URL.Path
+		}
+		inflightPattern := pattern
 
 		rw := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 		s.requestsInflight.WithLabelValues(s.appName, inflightPattern).Inc()
 		start := time.Now()
 
 		defer func() {
-			pattern := r.Pattern
-
 			if rec := recover(); rec != nil {
 				s.logger.Error("panic recovered",
 					slog.Any("panic", rec),
